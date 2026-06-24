@@ -1,0 +1,26 @@
+# Example systemd unit for uhub_server.
+#
+# Install:
+#   sudo cp uhub.service.example /etc/systemd/system/uhub.service
+#   # edit the token below (or better, use an EnvironmentFile — see note)
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now uhub
+#
+# SECURITY: do NOT commit a real token. Either set it inline here on the host
+# only, or keep it in a root-only EnvironmentFile that is never checked in:
+#   Environment is replaced by:  EnvironmentFile=/etc/uhub/uhub.env
+#   with a line:  UHUB_TOKEN=<your-32+-char-random-token>
+# Generate one with:  openssl rand -hex 32
+
+[Unit]
+Description=USB hub power control server
+After=network.target
+
+[Service]
+Environment=UHUB_TOKEN=CHANGE_ME_USE_A_RANDOM_32_CHAR_TOKEN
+ExecStart=/usr/bin/python3 /opt/uhub/uhub_server.py \
+  --cert /opt/uhub/uhub-cert.pem --key /opt/uhub/uhub-key.pem --port 8443
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

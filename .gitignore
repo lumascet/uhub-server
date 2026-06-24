@@ -1,0 +1,21 @@
+# --- Secrets / TLS material — NEVER commit ---
+*.pem
+uhub-cert.pem
+uhub-key.pem
+
+# Shared bearer token must never be hard-coded or committed.
+# It is supplied at runtime via --token or the UHUB_TOKEN env var.
+.env
+*.env
+
+# --- Site-specific runtime data ---
+# Live label store contains your hub/port/device names. Commit the
+# *.example.json template instead.
+uhub_labels.json
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
