@@ -8,6 +8,19 @@ smart (per-port-power-switching / `ppps`) USB hubs.
 Runs on the host that the USB hubs are physically attached to. Python 3.8+,
 standard library only.
 
+## Screenshots
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/screenshot-by-hub.png" alt="uhub_server web UI — by hub" height="520"></td>
+    <td align="center"><img src="docs/screenshot-by-label.png" alt="uhub_server web UI — by label" height="520"></td>
+  </tr>
+  <tr>
+    <td align="center"><em>By hub</em> — ports grouped per USB hub, with live power/link state</td>
+    <td align="center"><em>By label</em> — your labeled ports, sorted by label</td>
+  </tr>
+</table>
+
 ## Features
 
 - List all switchable ports on all `ppps` hubs (`GET /ports`)
