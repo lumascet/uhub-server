@@ -26,6 +26,7 @@ standard library only.
 - List all switchable ports on all `ppps` hubs (`GET /ports`)
 - Power `off` / `on` / `cycle` / `toggle` a port (`POST /ports/action`)
 - Persisted, human-friendly labels for ports and devices (`POST /labels`)
+- MCP server at `/mcp` so AI agents (e.g. Claude Code) can list and power-cycle ports by label
 - Built-in single-page web UI (served at `/`) with "by hub" and "by label" views
 - Bearer-token auth on every endpoint except `GET /health`
 - TLS (HTTPS) required
@@ -100,12 +101,51 @@ All endpoints except `GET /health` require an
 | `GET`  | `/ports`         | List all switchable ports on all `ppps` hubs  |
 | `POST` | `/ports/action`  | `{location, port, action}` — off/on/cycle/toggle |
 | `POST` | `/labels`        | Set/clear a port or device label              |
+| `POST` | `/mcp`           | MCP server (see below)                        |
 
 Example:
 
 ```bash
 curl -k -H "Authorization: Bearer $UHUB_TOKEN" https://10.0.11.5:8443/ports
 ```
+
+## MCP server (for AI agents)
+
+`POST /mcp` speaks the [Model Context Protocol](https://modelcontextprotocol.io)
+(Streamable HTTP transport, stateless, JSON responses), protected by the same
+bearer token. Still standard library only.
+
+| Tool | What it does |
+|------|--------------|
+| `list_ports` | All switchable ports with power/link state, attached device and its port/device labels. `only_connected` filters to ports with a device. |
+| `port_power` | `off` / `on` / `toggle` / `cycle` a port, addressed by `label` (slot label like `"3"` or device label like `"XILINX DEBUGGER"`) or by `location` + `port`. |
+| `set_label` | Set or clear a port (slot) or device label. |
+
+Safety rules built into `port_power`:
+
+- A port that feeds a **downstream hub** is refused unless `force: true` is
+  passed. Switching it would cut power to every port behind it.
+- A label that matches more than one port (e.g. two identical debuggers) is
+  refused with the candidate locations; the agent must then use
+  `location` + `port`.
+
+### Connect Claude Code
+
+```bash
+claude mcp add --transport http uhub https://usbhub.int.fantana.at/mcp \
+  --header "Authorization: Bearer <token>"
+```
+
+Claude Code runs on Node.js, which doesn't trust the Windows/macOS certificate
+store by default. If the URL uses a private CA (or the self-signed cert),
+point Node at it before starting Claude Code:
+
+```bash
+export NODE_EXTRA_CA_CERTS=/path/to/fantana-lan-ca.crt
+# PowerShell: $env:NODE_EXTRA_CA_CERTS = "C:\path\to\fantana-lan-ca.crt"
+```
+
+Then run `/mcp` inside Claude Code to check that `uhub` is connected.
 
 ## Security notes
 
@@ -114,3 +154,5 @@ curl -k -H "Authorization: Bearer $UHUB_TOKEN" https://10.0.11.5:8443/ports
 - The bearer token grants full power-control over the hubs — treat it as a
   secret. Never commit it (not in code, not in the systemd unit).
 - The server only invokes `uhubctl` with validated `location`/`port` arguments.
+- Anyone (or any agent) holding the token can switch ports via `/mcp`. Agents
+  should ask before switching a port that has a device on it.

@@ -9,6 +9,7 @@ Endpoints
     GET  /ports              -> list all switchable ports on all ppps hubs
     POST /ports/action       -> perform off/on/cycle/toggle on a port
     GET  /health             -> liveness check (no auth)
+    POST /mcp                -> MCP server (Streamable HTTP) for AI agents
 
 Auth: every request except /health must send  Authorization: Bearer <token>
 
@@ -720,6 +721,221 @@ if (TOKEN) { showApp(); refresh(); }
 
 
 # ---------------------------------------------------------------------------
+# MCP (Model Context Protocol) endpoint  --  POST /mcp
+#   Streamable-HTTP transport, stateless, plain JSON responses (no SSE).
+#   Same bearer token as the REST API. Lets AI agents (e.g. Claude Code) list
+#   and power-cycle ports by their labels.
+# ---------------------------------------------------------------------------
+
+MCP_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+MCP_SERVER_INFO = {"name": "uhub", "version": "1.1.0"}
+MCP_INSTRUCTIONS = (
+    "Controls power on smart USB hubs attached to the lab host. Call list_ports "
+    "first. Ports are addressed by hub 'location' + 'port', or by a label "
+    "(port slot label such as '3', or device label such as 'XILINX DEBUGGER'). "
+    "Use action 'cycle' to reset a stuck device. Ports that feed a downstream "
+    "hub are protected: switching them cuts power to everything behind them, "
+    "so they need force=true and should only be touched if the user asks."
+)
+
+_TARGET_PROPS = {
+    "label": {"type": "string",
+              "description": "Port slot label (e.g. '3') or device label (e.g. 'XILINX DEBUGGER'). "
+                             "Alternative to location+port."},
+    "location": {"type": "string", "description": "Hub location, e.g. '3-4.3.4'."},
+    "port": {"type": "integer", "minimum": 1, "description": "Port number on that hub."},
+}
+
+MCP_TOOLS = [
+    {
+        "name": "list_ports",
+        "title": "List USB hub ports",
+        "description": "List every switchable port on all smart USB hubs with power state, the "
+                       "connected device (VID:PID, name, serial) and its port/device labels.",
+        "inputSchema": {"type": "object", "properties": {
+            "only_connected": {"type": "boolean", "default": False,
+                               "description": "Only return ports with a device attached."}}},
+        "annotations": {"readOnlyHint": True, "openWorldHint": False},
+    },
+    {
+        "name": "port_power",
+        "title": "Switch USB port power",
+        "description": "Turn a USB port off, on, toggle it, or power-cycle it (off, wait, on) to "
+                       "reset the attached device. Address it by label or by location+port.",
+        "inputSchema": {"type": "object", "properties": {
+            **_TARGET_PROPS,
+            "action": {"type": "string", "enum": sorted(VALID_ACTIONS)},
+            "delay": {"type": "integer", "minimum": 1, "maximum": 60, "default": 2,
+                      "description": "Seconds off during 'cycle'."},
+            "force": {"type": "boolean", "default": False,
+                      "description": "Required to switch a port that feeds a downstream hub."}},
+            "required": ["action"]},
+        "annotations": {"readOnlyHint": False, "destructiveHint": True,
+                        "idempotentHint": False, "openWorldHint": False},
+    },
+    {
+        "name": "set_label",
+        "title": "Label a port or device",
+        "description": "Set or clear a label. scope 'port' labels the physical slot "
+                       "(location+port); scope 'device' labels the unit (device key VID:PID@serial "
+                       "from list_ports) and follows it to any port. Empty label clears it.",
+        "inputSchema": {"type": "object", "properties": {
+            "scope": {"type": "string", "enum": ["port", "device"]},
+            "location": _TARGET_PROPS["location"],
+            "port": _TARGET_PROPS["port"],
+            "key": {"type": "string", "description": "Device key, e.g. '0403:6001@AG0JNPD3'."},
+            "label": {"type": "string", "maxLength": 80}},
+            "required": ["scope", "label"]},
+        "annotations": {"readOnlyHint": False, "destructiveHint": False,
+                        "idempotentHint": True, "openWorldHint": False},
+    },
+]
+
+
+class ToolError(Exception):
+    """Error reported back to the model as a tool result with isError=true."""
+
+
+def _is_hub_device(dev):
+    """True if the device on a port is itself a USB hub (e.g. 'VIA Labs ... USB2.0 Hub ... ppps')."""
+    if not dev:
+        return False
+    text = f'{dev.get("description") or ""} {dev.get("serial") or ""}'.lower()
+    return "hub" in text.split(",")[0] or "ppps" in text
+
+
+def _flat_ports():
+    """All ports as flat dicts, with labels and a 'feeds_hub' marker."""
+    hubs, err = list_ports()
+    if err:
+        raise ToolError(err)
+    labels = load_labels()
+    rows = []
+    for hub in hubs:
+        for p in hub["ports"]:
+            dev = p["device"]
+            flags = p["flags"].lower()
+            rows.append({
+                "location": hub["location"],
+                "port": p["port"],
+                "port_label": labels["ports"].get(f'{hub["location"]}:{p["port"]}'),
+                "powered": "power" in flags,
+                "connected": "connect" in flags,
+                "device": dev,
+                "device_label": (labels["devices"].get(dev["key"]) or labels["devices"].get(dev["vidpid"]))
+                                if dev else None,
+                "feeds_hub": _is_hub_device(dev),
+                "hub": hub["description"],
+            })
+    return rows
+
+
+def _resolve_target(args):
+    """Return the single port row addressed by label or location+port."""
+    rows = _flat_ports()
+    label = (args.get("label") or "").strip()
+    if label:
+        want = label.casefold()
+        hits = [r for r in rows if (r["port_label"] or "").casefold() == want
+                or (r["device_label"] or "").casefold() == want]
+        if not hits:
+            raise ToolError(f"no port or device labelled '{label}' on the connected hubs")
+        if len(hits) > 1:
+            where = ", ".join(f'{r["location"]}:{r["port"]}' for r in hits)
+            raise ToolError(f"label '{label}' is ambiguous ({where}); use location+port")
+        return hits[0]
+    loc, port = args.get("location"), args.get("port")
+    if loc is None or port is None:
+        raise ToolError("give either 'label' or both 'location' and 'port'")
+    for r in rows:
+        if r["location"] == str(loc) and r["port"] == int(port):
+            return r
+    raise ToolError(f"port {loc}:{port} not found on the connected hubs")
+
+
+def mcp_call_tool(name, args):
+    """Run a tool; return a JSON-serialisable result. Raises ToolError."""
+    if name == "list_ports":
+        rows = _flat_ports()
+        if args.get("only_connected"):
+            rows = [r for r in rows if r["connected"]]
+        return {"ports": rows}
+    if name == "port_power":
+        action = args.get("action")
+        if action not in VALID_ACTIONS:
+            raise ToolError(f"action must be one of {sorted(VALID_ACTIONS)}")
+        row = _resolve_target(args)
+        if row["feeds_hub"] and not args.get("force"):
+            raise ToolError(f'{row["location"]}:{row["port"]} feeds a downstream hub; switching it '
+                            "cuts power to every port behind it. Pass force=true only if the user "
+                            "explicitly wants that.")
+        delay = args.get("delay", 2) if action == "cycle" else None
+        out, err = do_action(row["location"], row["port"], action, delay)
+        if err:
+            raise ToolError(err)
+        return {"location": row["location"], "port": row["port"], "action": action,
+                "port_label": row["port_label"], "device_label": row["device_label"],
+                "device": row["device"], "uhubctl": out.strip()}
+    if name == "set_label":
+        scope = args.get("scope")
+        if scope == "port":
+            if args.get("location") is None or args.get("port") is None:
+                raise ToolError("scope 'port' needs location and port")
+            key = f'{args["location"]}:{args["port"]}'
+        elif scope == "device":
+            key = args.get("key") or ""
+        else:
+            raise ToolError("scope must be 'port' or 'device'")
+        labels, err = set_label(scope, key, args.get("label", ""))
+        if err:
+            raise ToolError(err)
+        return {"labels": labels}
+    raise KeyError(name)
+
+
+def mcp_handle(msg):
+    """Handle one JSON-RPC message. Returns a response dict, or None for notifications."""
+    if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or "method" not in msg:
+        return {"jsonrpc": "2.0", "id": None,
+                "error": {"code": -32600, "message": "invalid request"}}
+    mid, method, params = msg.get("id"), msg["method"], msg.get("params") or {}
+    if "id" not in msg:  # notification (e.g. notifications/initialized)
+        return None
+
+    def ok(result):
+        return {"jsonrpc": "2.0", "id": mid, "result": result}
+
+    def fail(code, text):
+        return {"jsonrpc": "2.0", "id": mid, "error": {"code": code, "message": text}}
+
+    if method == "initialize":
+        asked = params.get("protocolVersion")
+        version = asked if asked in MCP_PROTOCOL_VERSIONS else MCP_PROTOCOL_VERSIONS[0]
+        return ok({"protocolVersion": version,
+                   "capabilities": {"tools": {"listChanged": False}},
+                   "serverInfo": MCP_SERVER_INFO,
+                   "instructions": MCP_INSTRUCTIONS})
+    if method == "ping":
+        return ok({})
+    if method == "tools/list":
+        return ok({"tools": MCP_TOOLS})
+    if method == "tools/call":
+        name = params.get("name")
+        args = params.get("arguments") or {}
+        if not isinstance(args, dict):
+            return fail(-32602, "arguments must be an object")
+        try:
+            result = mcp_call_tool(name, args)
+        except KeyError:
+            return fail(-32602, f"unknown tool '{name}'")
+        except (ToolError, ValueError, TypeError) as e:
+            return ok({"content": [{"type": "text", "text": f"Error: {e}"}], "isError": True})
+        return ok({"content": [{"type": "text", "text": json.dumps(result, indent=1)}],
+                   "structuredContent": result, "isError": False})
+    return fail(-32601, f"method not found: {method}")
+
+
+# ---------------------------------------------------------------------------
 # HTTP handler
 # ---------------------------------------------------------------------------
 
@@ -744,7 +960,45 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return _consttime_eq(header[7:].strip(), self.token)
 
+    def _handle_mcp(self):
+        """POST /mcp: JSON-RPC over MCP Streamable HTTP (JSON responses only)."""
+        if not self._authed():
+            self._send(401, {"error": "unauthorized"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+            msg = json.loads(self.rfile.read(length) or b"null")
+        except (ValueError, json.JSONDecodeError):
+            self._send(400, {"jsonrpc": "2.0", "id": None,
+                             "error": {"code": -32700, "message": "parse error"}})
+            return
+        if isinstance(msg, list):
+            replies = [r for r in (mcp_handle(m) for m in msg) if r is not None]
+        else:
+            replies = mcp_handle(msg)
+        if not replies:  # only notifications / responses
+            self.send_response(202)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self._send(200, replies)
+
+    def do_DELETE(self):
+        if self.path == "/mcp":  # stateless server: no sessions to end
+            self.send_response(405)
+            self.send_header("Allow", "POST")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self._send(404, {"error": "not found"})
+
     def do_GET(self):
+        if self.path == "/mcp":  # no server-initiated SSE stream
+            self.send_response(405)
+            self.send_header("Allow", "POST")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if self.path == "/health":
             self._send(200, {"status": "ok"})
             return
@@ -772,6 +1026,9 @@ class Handler(BaseHTTPRequestHandler):
         self._send(404, {"error": "not found"})
 
     def do_POST(self):
+        if self.path == "/mcp":
+            self._handle_mcp()
+            return
         if not self._authed():
             self._send(401, {"error": "unauthorized"})
             return
